@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 import re
@@ -7,6 +8,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 from seleniumbase import SB
+
+# 确保 GitHub Actions 实时输出日志
+print = functools.partial(print, flush=True)
 
 LOGIN_URL = "https://app.arkya.gg/connexion"
 LOCAL_PROXY_HOST = "127.0.0.1"
@@ -41,19 +45,27 @@ def send_tg_message(text: str, image_path: str | None = None):
         print(f"[TG] 发送通知失败: {e}")
 
 
-def save_failure_screenshot(sb, path: str = "screenshots/error_failure.png") -> str | None:
-    """在异常时尽量保存当前浏览器画面截图"""
+def save_shot(sb, path: str) -> str | None:
+    """兼容 CDP Mode 与普通模式的截图函数"""
     if sb is None:
         return None
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        sb.save_screenshot(path)
+        try:
+            sb.cdp.save_screenshot(path)
+        except Exception:
+            sb.save_screenshot(path)
         if os.path.exists(path):
-            print(f"[Screenshot] 已保存失败截图: {path}")
+            print(f"[Screenshot] 已保存截图: {path}")
             return path
     except Exception as se:
-        print(f"[Screenshot] 保存失败截图出错: {se}")
+        print(f"[Screenshot] 保存截图出错: {se}")
     return None
+
+
+def cdp_eval(sb, js_expr: str):
+    """在 CDP Mode 下执行 JS 表达式"""
+    return sb.cdp.evaluate(js_expr)
 
 
 def build_singbox_config(hy2_url: str, config_path: str = "singbox.json") -> dict:
@@ -99,7 +111,6 @@ def build_singbox_config(hy2_url: str, config_path: str = "singbox.json") -> dic
             "password": obfs_password,
         }
 
-    # 支持 mport 端口跳跃，例如 mport=20000-20100 或 20000-20100,30000-30050
     if mport:
         ports = [p.strip().replace("-", ":") for p in mport.split(",") if p.strip()]
         if ports:
@@ -184,107 +195,80 @@ def stop_singbox(proc: subprocess.Popen | None):
             pass
 
 
-def has_discord_button(sb) -> bool:
+def is_login_page_ready(sb) -> bool:
+    """不注入复杂脚本，仅读取页面源码判断是否已通过整页盾进入登录页"""
     try:
-        return bool(
-            sb.execute_script(
-                """
-                const els = Array.from(document.querySelectorAll('button, a'));
-                return els.some(e => (e.innerText || '').toLowerCase().includes('continue with discord'));
-                """
-            )
-        )
+        html = (sb.cdp.get_page_source() or "").lower()
+        return "continue with discord" in html
     except Exception:
         return False
 
 
-def is_cf_challenge(sb) -> bool:
-    try:
-        title = (sb.get_title() or "").lower()
-        body = (sb.execute_script("return (document.body && document.body.innerText) || '';") or "").lower()
-        keywords = [
-            "performing security verification",
-            "just a moment",
-            "verify you are human",
-            "checking your browser",
-            "attention required",
-        ]
-        if any(k in title or k in body for k in keywords):
-            return True
-        # 检测页面是否仍存在 Turnstile iframe
-        has_turnstile = sb.execute_script(
-            """
-            return Array.from(document.querySelectorAll('iframe')).some(f => {
-                const src = (f.src || '').toLowerCase();
-                return src.includes('challenges.cloudflare.com') || src.includes('turnstile');
-            });
-            """
-        )
-        return bool(has_turnstile)
-    except Exception:
-        return False
+def wait_and_pass_cloudflare(sb, max_attempts: int = 5) -> bool:
+    """在 CDP Mode 下耐心等待并调用 solve_captcha 过 Cloudflare"""
+    print("[CF] 等待初始页面与验证框渲染 (8s)...")
+    sb.sleep(8)
 
+    if is_login_page_ready(sb):
+        print("[CF] 无需手动过盾，已直接进入登录页！")
+        return True
 
-def wait_and_pass_cloudflare(sb, timeout: int = 90) -> bool:
-    """循环等待 Cloudflare 验证框渲染完成并尝试通过"""
-    start = time.time()
-    attempt = 0
-
-    while time.time() - start < timeout:
-        if has_discord_button(sb):
-            print("[CF] 登录页已就绪（已检测到 Continue with Discord）")
-            return True
-
-        attempt += 1
-        elapsed = int(time.time() - start)
-        if is_cf_challenge(sb):
-            print(f"[CF] 第 {attempt} 次尝试通过 Cloudflare 验证（已耗时 {elapsed}s）...")
+    for attempt in range(1, max_attempts + 1):
+        print(f"[CF] 第 {attempt}/{max_attempts} 次尝试通过 Cloudflare 验证...")
+        try:
+            sb.solve_captcha()
+        except Exception as e:
+            print(f"[CF] solve_captcha 异常，尝试 uc_gui_click_captcha: {e}")
             try:
                 sb.uc_gui_click_captcha()
-            except Exception as e:
-                print(f"[CF] uc_gui_click_captcha 调用异常: {e}")
+            except Exception as e2:
+                print(f"[CF] uc_gui_click_captcha 也异常: {e2}")
 
-            time.sleep(6)
+        # 给 Cloudflare 足够时间完成校验，避免频繁点击触发 Stuck looping
+        sb.sleep(10)
 
-            if has_discord_button(sb):
-                print("[CF] Cloudflare 验证通过，已进入登录页！")
+        if is_login_page_ready(sb):
+            print("[CF] Cloudflare 验证通过，已进入 Arkya 登录页！")
+            return True
+
+        save_shot(sb, f"screenshots/cf_attempt_{attempt}.png")
+
+        # 第 3 次仍未通过时，重新加载一次页面重置挑战令牌
+        if attempt == 3:
+            print("[CF] 验证仍未通过，重新打开登录页刷新挑战...")
+            try:
+                sb.cdp.open(LOGIN_URL)
+            except Exception:
+                pass
+            sb.sleep(8)
+            if is_login_page_ready(sb):
+                print("[CF] 刷新后直接进入登录页！")
                 return True
 
-            # 如果连续多次仍未通过，尝试重连刷新一次挑战
-            if attempt in (4, 8):
-                print("[CF] 尝试重新打开页面刷新验证状态...")
-                try:
-                    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
-                except Exception:
-                    pass
-                time.sleep(5)
-        else:
-            print(f"[CF] 页面加载中...（已耗时 {elapsed}s）")
-            time.sleep(3)
-
-    return has_discord_button(sb)
+    return is_login_page_ready(sb)
 
 
 def inject_discord_token(sb, token: str):
-    """在 Discord 页面注入 Token 并刷新"""
-    js_code = """
-    const token = arguments[0];
-    function login(t) {
-        setInterval(() => {
-            try {
+    """在 Discord 登录页注入 Token 并刷新"""
+    token_json = json.dumps(token)
+    js_code = f"""
+    (() => {{
+        const t = {token_json};
+        setInterval(() => {{
+            try {{
                 const iframe = document.createElement('iframe');
                 document.body.appendChild(iframe);
-                iframe.contentWindow.localStorage.token = `"${t}"`;
-            } catch (e) {}
-        }, 50);
-        setTimeout(() => {
+                iframe.contentWindow.localStorage.token = `"${{t}}"`;
+            }} catch (e) {{}}
+        }}, 50);
+        setTimeout(() => {{
             location.reload();
-        }, 1200);
-    }
-    login(token);
+        }}, 1200);
+        return true;
+    }})()
     """
-    sb.execute_script(js_code, token)
-    time.sleep(5)
+    cdp_eval(sb, js_code)
+    sb.sleep(6)
 
 
 def extract_extend_before(page_text: str) -> str:
@@ -295,14 +279,14 @@ def extract_extend_before(page_text: str) -> str:
     return ""
 
 
-def wait_for_discord_and_authorize(sb, discord_token: str, timeout: int = 75):
+def wait_for_discord_and_authorize(sb, discord_token: str, timeout: int = 80) -> bool:
     """处理点击 Continue with Discord 后的跳转、Token 注入与授权"""
     start = time.time()
     token_injected = False
     authorized_clicked = False
 
     while time.time() - start < timeout:
-        url = sb.get_current_url().lower()
+        url = (sb.cdp.get_current_url() or "").lower()
         print(f"[OAuth] 当前 URL: {url}")
 
         if "app.arkya.gg" in url and "/connexion" not in url:
@@ -314,66 +298,75 @@ def wait_for_discord_and_authorize(sb, discord_token: str, timeout: int = 75):
                 print("[OAuth] 检测到 Discord 登录页，正在注入 Token...")
                 inject_discord_token(sb, discord_token)
                 token_injected = True
-                time.sleep(5)
+                sb.sleep(5)
                 continue
 
             if "oauth2/authorize" in url and not authorized_clicked:
-                time.sleep(2)
-                clicked = sb.execute_script(
+                sb.sleep(3)
+                clicked = cdp_eval(
+                    sb,
                     """
-                    const buttons = Array.from(document.querySelectorAll('button'));
-                    const target = buttons.find(b => {
-                        const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
-                        return txt === 'authorize' || txt === '授权' || txt.includes('authorize');
-                    });
-                    if (target) {
-                        target.scrollIntoView({block: 'center'});
-                        target.click();
-                        return target.innerText.trim();
-                    }
-                    return null;
-                    """
+                    (() => {
+                        const buttons = Array.from(document.querySelectorAll('button'));
+                        const target = buttons.find(b => {
+                            const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                            return txt === 'authorize' || txt === '授权' || txt.includes('authorize');
+                        });
+                        if (target) {
+                            target.scrollIntoView({block: 'center'});
+                            target.click();
+                            return target.innerText.trim();
+                        }
+                        return null;
+                    })()
+                    """,
                 )
                 if clicked:
                     print(f"[OAuth] 已点击授权按钮: {clicked}")
                     authorized_clicked = True
-                    time.sleep(6)
+                    sb.sleep(6)
                     continue
 
-        time.sleep(2)
+        sb.sleep(2)
 
-    return "app.arkya.gg" in sb.get_current_url().lower() and "/connexion" not in sb.get_current_url().lower()
+    final_url = (sb.cdp.get_current_url() or "").lower()
+    return "app.arkya.gg" in final_url and "/connexion" not in final_url
 
 
 def click_server_card(sb) -> bool:
     """点击画布中间的服务器小方框，备选点击左侧 Services 列表中的服务器"""
-    clicked = sb.execute_script(
+    clicked = cdp_eval(
+        sb,
         """
-        const allEls = Array.from(document.querySelectorAll('div, button, a, section'));
-        let card = allEls.find(el => {
-            const t = (el.innerText || '').trim();
-            return t.includes('Game server') && /\\d+\\.\\d+\\.\\d+\\.\\d+:\\d+/.test(t) && el.offsetWidth > 100 && el.offsetWidth < 450 && el.offsetHeight < 300;
-        });
-        if (card) {
-            card.scrollIntoView({block: 'center', inline: 'center'});
-            card.click();
-            return 'canvas-card';
-        }
-        card = allEls.find(el => {
-            const t = (el.innerText || '').trim();
-            return (t.includes('Minecraft') || t.includes('Online for')) && el.offsetWidth > 80 && el.offsetWidth < 360 && el.offsetHeight > 30 && el.offsetHeight < 120;
-        });
-        if (card) {
-            card.scrollIntoView({block: 'center'});
-            card.click();
-            return 'sidebar-item';
-        }
-        return null;
-        """
+        (() => {
+            const allEls = Array.from(document.querySelectorAll('div, button, a, section'));
+            let card = allEls.find(el => {
+                const t = (el.innerText || '').trim();
+                return t.includes('Game server') && /\\d+\\.\\d+\\.\\d+\\.\\d+:\\d+/.test(t)
+                    && el.offsetWidth > 100 && el.offsetWidth < 450 && el.offsetHeight < 300;
+            });
+            if (card) {
+                card.scrollIntoView({block: 'center', inline: 'center'});
+                card.click();
+                return 'canvas-card';
+            }
+            card = allEls.find(el => {
+                const t = (el.innerText || '').trim();
+                return (t.includes('Minecraft') || t.includes('Online for'))
+                    && el.offsetWidth > 80 && el.offsetWidth < 360 && el.offsetHeight > 30 && el.offsetHeight < 120;
+            });
+            if (card) {
+                card.scrollIntoView({block: 'center'});
+                card.click();
+                return 'sidebar-item';
+            }
+            return null;
+        })()
+        """,
     )
     if clicked:
         print(f"[Panel] 已点击服务器入口 ({clicked})")
-        time.sleep(4)
+        sb.sleep(4)
         return True
     return False
 
@@ -394,83 +387,94 @@ def main():
         singbox_proc = start_singbox(hy2_url)
         proxy_arg = f"{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}" if singbox_proc else None
 
-        print("[SB] 启动 SeleniumBase UC 模式 (xvfb 无头显示)...")
-        with SB(uc=True, xvfb=True, proxy=proxy_arg) as sb:
+        print("[SB] 启动 SeleniumBase UC + CDP 模式 (xvfb 1920x1080)...")
+        with SB(
+            uc=True,
+            xvfb=True,
+            xvfb_metrics="1920,1080",
+            incognito=True,
+            locale="en",
+            proxy=proxy_arg,
+        ) as sb:
             try:
-                sb.set_window_size(1920, 1080)
+                print(f"[Arkya] 使用 CDP Mode 打开登录页: {LOGIN_URL}")
+                sb.activate_cdp_mode(LOGIN_URL)
+                try:
+                    sb.cdp.maximize()
+                except Exception:
+                    pass
 
-                print(f"[Arkya] 打开登录页: {LOGIN_URL}")
-                sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
-                time.sleep(5)
-
-                # 循环等待并处理 Cloudflare 验证码
-                passed = wait_and_pass_cloudflare(sb, timeout=90)
-                sb.save_screenshot("screenshots/01_login.png")
+                # 1. 通过 Cloudflare 整页验证
+                passed = wait_and_pass_cloudflare(sb, max_attempts=5)
+                save_shot(sb, "screenshots/01_login.png")
                 if not passed:
-                    raise RuntimeError("Cloudflare 验证超时，未能进入 Arkya 登录页（可能当前节点 IP 风控较高）")
+                    raise RuntimeError(
+                        "Cloudflare 验证仍陷入循环，未能进入 Arkya 登录页（建议更换更干净的 HY2 节点 IP，或改用 Cookie 登录）"
+                    )
 
-                # 登录页内如果还有内嵌 Turnstile，再轻点一次尝试过掉
-                if is_cf_challenge(sb):
-                    print("[CF] 检测到登录页内嵌 Turnstile，尝试点击...")
-                    try:
-                        sb.uc_gui_click_captcha()
-                        time.sleep(4)
-                    except Exception:
-                        pass
-                    sb.save_screenshot("screenshots/01b_login_after_turnstile.png")
-
+                # 2. 点击 Continue with Discord
                 print("[Arkya] 点击 Continue with Discord...")
-                discord_btn = sb.execute_script(
+                discord_clicked = cdp_eval(
+                    sb,
                     """
-                    const els = Array.from(document.querySelectorAll('button, a'));
-                    const btn = els.find(e => (e.innerText || '').toLowerCase().includes('continue with discord'));
-                    if (btn) {
-                        btn.scrollIntoView({block: 'center'});
-                        btn.click();
-                        return true;
-                    }
-                    return false;
-                    """
+                    (() => {
+                        const els = Array.from(document.querySelectorAll('button, a'));
+                        const btn = els.find(e => (e.innerText || '').toLowerCase().includes('continue with discord'));
+                        if (btn) {
+                            btn.scrollIntoView({block: 'center'});
+                            btn.click();
+                            return true;
+                        }
+                        return false;
+                    })()
+                    """,
                 )
-                if not discord_btn:
-                    sb.uc_click('button:contains("Continue with Discord")', reconnect_time=5)
+                if not discord_clicked:
+                    sb.cdp.click('button:contains("Continue with Discord")')
 
-                time.sleep(4)
-                ok = wait_for_discord_and_authorize(sb, discord_token, timeout=75)
-                sb.save_screenshot("screenshots/02_after_login.png")
+                sb.sleep(5)
+
+                # 3. 注入 Discord Token 并完成 OAuth 授权
+                ok = wait_for_discord_and_authorize(sb, discord_token, timeout=80)
+                save_shot(sb, "screenshots/02_after_login.png")
                 if not ok:
-                    raise RuntimeError(f"Discord 登录/授权未完成，当前 URL: {sb.get_current_url()}")
+                    raise RuntimeError(f"Discord 登录/授权未完成，当前 URL: {sb.cdp.get_current_url()}")
 
-                if target_project_url and target_project_url not in sb.get_current_url():
+                if target_project_url and target_project_url not in (sb.cdp.get_current_url() or ""):
                     print(f"[Arkya] 跳转到项目页: {target_project_url}")
-                    sb.open(target_project_url)
-                    time.sleep(5)
+                    sb.cdp.open(target_project_url)
+                    sb.sleep(5)
 
-                time.sleep(4)
-                sb.save_screenshot("screenshots/03_dashboard.png")
+                sb.sleep(4)
+                save_shot(sb, "screenshots/03_dashboard.png")
 
+                # 4. 点击中间的服务器方框
                 if not click_server_card(sb):
                     raise RuntimeError("未能找到或点击中间的服务器方框")
 
-                time.sleep(3)
-                sb.save_screenshot("screenshots/04_server_panel.png")
+                sb.sleep(3)
+                save_shot(sb, "screenshots/04_server_panel.png")
 
-                body_before = sb.execute_script("return document.body.innerText || '';")
+                body_before = cdp_eval(sb, "(document.body && document.body.innerText) || ''") or ""
                 before_time = extract_extend_before(body_before)
                 print(f"[Renew] 续期前剩余时间文本: {before_time or '未检测到'}")
 
-                clicked_extend = sb.execute_script(
+                # 5. 点击 Extend by 7 days
+                clicked_extend = cdp_eval(
+                    sb,
                     """
-                    const btns = Array.from(document.querySelectorAll('button, a'));
-                    const target = btns.find(b => (b.innerText || '').toLowerCase().includes('extend by 7 days'));
-                    if (target) {
-                        target.scrollIntoView({block: 'center'});
-                        if (target.disabled) return 'DISABLED';
-                        target.click();
-                        return 'CLICKED';
-                    }
-                    return 'NOT_FOUND';
-                    """
+                    (() => {
+                        const btns = Array.from(document.querySelectorAll('button, a'));
+                        const target = btns.find(b => (b.innerText || '').toLowerCase().includes('extend by 7 days'));
+                        if (target) {
+                            target.scrollIntoView({block: 'center'});
+                            if (target.disabled) return 'DISABLED';
+                            target.click();
+                            return 'CLICKED';
+                        }
+                        return 'NOT_FOUND';
+                    })()
+                    """,
                 )
                 print(f"[Renew] Extend by 7 days 按钮状态: {clicked_extend}")
 
@@ -486,9 +490,10 @@ def main():
                     send_tg_message(msg, "screenshots/04_server_panel.png")
                     return
 
-                time.sleep(5)
-                sb.save_screenshot("screenshots/05_after_extend.png")
-                body_after = sb.execute_script("return document.body.innerText || '';")
+                # 6. 验证剩余时间
+                sb.sleep(5)
+                save_shot(sb, "screenshots/05_after_extend.png")
+                body_after = cdp_eval(sb, "(document.body && document.body.innerText) || ''") or ""
                 after_time = extract_extend_before(body_after)
                 print(f"[Renew] 续期后剩余时间文本: {after_time or '未检测到'}")
 
@@ -498,12 +503,12 @@ def main():
                     send_tg_message(msg, "screenshots/05_after_extend.png")
                 else:
                     print("[Renew] 页面文案未立即变化，刷新页面进行二次确认...")
-                    sb.refresh()
-                    time.sleep(6)
+                    cdp_eval(sb, "location.reload()")
+                    sb.sleep(6)
                     click_server_card(sb)
-                    time.sleep(3)
-                    sb.save_screenshot("screenshots/06_verify_after_refresh.png")
-                    body_verify = sb.execute_script("return document.body.innerText || '';")
+                    sb.sleep(3)
+                    save_shot(sb, "screenshots/06_verify_after_refresh.png")
+                    body_verify = cdp_eval(sb, "(document.body && document.body.innerText) || ''") or ""
                     verify_time = extract_extend_before(body_verify)
                     print(f"[Renew] 刷新后到期时间文本: {verify_time or '未检测到'}")
 
@@ -519,7 +524,7 @@ def main():
                         print(msg)
                         send_tg_message(msg, "screenshots/06_verify_after_refresh.png")
             except Exception:
-                failure_shot = save_failure_screenshot(sb, "screenshots/error_failure.png")
+                failure_shot = save_shot(sb, "screenshots/error_failure.png")
                 raise
 
     except Exception as e:
