@@ -184,6 +184,87 @@ def stop_singbox(proc: subprocess.Popen | None):
             pass
 
 
+def has_discord_button(sb) -> bool:
+    try:
+        return bool(
+            sb.execute_script(
+                """
+                const els = Array.from(document.querySelectorAll('button, a'));
+                return els.some(e => (e.innerText || '').toLowerCase().includes('continue with discord'));
+                """
+            )
+        )
+    except Exception:
+        return False
+
+
+def is_cf_challenge(sb) -> bool:
+    try:
+        title = (sb.get_title() or "").lower()
+        body = (sb.execute_script("return (document.body && document.body.innerText) || '';") or "").lower()
+        keywords = [
+            "performing security verification",
+            "just a moment",
+            "verify you are human",
+            "checking your browser",
+            "attention required",
+        ]
+        if any(k in title or k in body for k in keywords):
+            return True
+        # 检测页面是否仍存在 Turnstile iframe
+        has_turnstile = sb.execute_script(
+            """
+            return Array.from(document.querySelectorAll('iframe')).some(f => {
+                const src = (f.src || '').toLowerCase();
+                return src.includes('challenges.cloudflare.com') || src.includes('turnstile');
+            });
+            """
+        )
+        return bool(has_turnstile)
+    except Exception:
+        return False
+
+
+def wait_and_pass_cloudflare(sb, timeout: int = 90) -> bool:
+    """循环等待 Cloudflare 验证框渲染完成并尝试通过"""
+    start = time.time()
+    attempt = 0
+
+    while time.time() - start < timeout:
+        if has_discord_button(sb):
+            print("[CF] 登录页已就绪（已检测到 Continue with Discord）")
+            return True
+
+        attempt += 1
+        elapsed = int(time.time() - start)
+        if is_cf_challenge(sb):
+            print(f"[CF] 第 {attempt} 次尝试通过 Cloudflare 验证（已耗时 {elapsed}s）...")
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception as e:
+                print(f"[CF] uc_gui_click_captcha 调用异常: {e}")
+
+            time.sleep(6)
+
+            if has_discord_button(sb):
+                print("[CF] Cloudflare 验证通过，已进入登录页！")
+                return True
+
+            # 如果连续多次仍未通过，尝试重连刷新一次挑战
+            if attempt in (4, 8):
+                print("[CF] 尝试重新打开页面刷新验证状态...")
+                try:
+                    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
+                except Exception:
+                    pass
+                time.sleep(5)
+        else:
+            print(f"[CF] 页面加载中...（已耗时 {elapsed}s）")
+            time.sleep(3)
+
+    return has_discord_button(sb)
+
+
 def inject_discord_token(sb, token: str):
     """在 Discord 页面注入 Token 并刷新"""
     js_code = """
@@ -214,7 +295,7 @@ def extract_extend_before(page_text: str) -> str:
     return ""
 
 
-def wait_for_discord_and_authorize(sb, discord_token: str, timeout: int = 60):
+def wait_for_discord_and_authorize(sb, discord_token: str, timeout: int = 75):
     """处理点击 Continue with Discord 后的跳转、Token 注入与授权"""
     start = time.time()
     token_injected = False
@@ -320,14 +401,23 @@ def main():
 
                 print(f"[Arkya] 打开登录页: {LOGIN_URL}")
                 sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
-                time.sleep(4)
+                time.sleep(5)
 
-                try:
-                    sb.uc_gui_click_captcha()
-                except Exception:
-                    pass
-                time.sleep(3)
+                # 循环等待并处理 Cloudflare 验证码
+                passed = wait_and_pass_cloudflare(sb, timeout=90)
                 sb.save_screenshot("screenshots/01_login.png")
+                if not passed:
+                    raise RuntimeError("Cloudflare 验证超时，未能进入 Arkya 登录页（可能当前节点 IP 风控较高）")
+
+                # 登录页内如果还有内嵌 Turnstile，再轻点一次尝试过掉
+                if is_cf_challenge(sb):
+                    print("[CF] 检测到登录页内嵌 Turnstile，尝试点击...")
+                    try:
+                        sb.uc_gui_click_captcha()
+                        time.sleep(4)
+                    except Exception:
+                        pass
+                    sb.save_screenshot("screenshots/01b_login_after_turnstile.png")
 
                 print("[Arkya] 点击 Continue with Discord...")
                 discord_btn = sb.execute_script(
