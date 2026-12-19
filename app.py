@@ -41,7 +41,7 @@ def send_tg_message(text: str, image_path: str | None = None):
         print(f"[TG] 发送通知失败: {e}")
 
 
-def save_failure_screenshot(sb: SB | None, path: str = "screenshots/error_failure.png") -> str | None:
+def save_failure_screenshot(sb, path: str = "screenshots/error_failure.png") -> str | None:
     """在异常时尽量保存当前浏览器画面截图"""
     if sb is None:
         return None
@@ -184,7 +184,7 @@ def stop_singbox(proc: subprocess.Popen | None):
             pass
 
 
-def inject_discord_token(sb: SB, token: str):
+def inject_discord_token(sb, token: str):
     """在 Discord 页面注入 Token 并刷新"""
     js_code = """
     const token = arguments[0];
@@ -214,7 +214,7 @@ def extract_extend_before(page_text: str) -> str:
     return ""
 
 
-def wait_for_discord_and_authorize(sb: SB, discord_token: str, timeout: int = 60):
+def wait_for_discord_and_authorize(sb, discord_token: str, timeout: int = 60):
     """处理点击 Continue with Discord 后的跳转、Token 注入与授权"""
     start = time.time()
     token_injected = False
@@ -264,7 +264,7 @@ def wait_for_discord_and_authorize(sb: SB, discord_token: str, timeout: int = 60
     return "app.arkya.gg" in sb.get_current_url().lower() and "/connexion" not in sb.get_current_url().lower()
 
 
-def click_server_card(sb: SB) -> bool:
+def click_server_card(sb) -> bool:
     """点击画布中间的服务器小方框，备选点击左侧 Services 列表中的服务器"""
     clicked = sb.execute_script(
         """
