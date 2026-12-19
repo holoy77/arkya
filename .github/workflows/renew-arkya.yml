@@ -1,0 +1,65 @@
+name: Auto Renew Arkya
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 每 3 天 UTC 04:15 自动执行一次（北京时间 12:15）
+    - cron: "15 4 */3 * *"
+
+jobs:
+  renew:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies & Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb curl jq tar unzip ca-certificates
+
+      - name: Install sing-box
+        run: |
+          SB_VER=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name' | sed 's/^v//')
+          echo "Installing sing-box v${SB_VER}..."
+          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-amd64.tar.gz" -o /tmp/sing-box.tar.gz
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          sudo mv "/tmp/sing-box-${SB_VER}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+          sing-box version
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install seleniumbase requests
+          seleniumbase install chromedriver latest
+
+      - name: Run Arkya renewal script
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          HY2_URL: ${{ secrets.HY2_URL }}
+          ARKYA_PROJECT_URL: ${{ secrets.ARKYA_PROJECT_URL }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          python app.py
+
+      - name: Upload debug screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkya-screenshots
+          path: screenshots/
+          retention-days: 7
+
+      - name: Cleanup sensitive files
+        if: always()
+        run: |
+          rm -f singbox.json
