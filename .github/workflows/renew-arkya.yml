@@ -26,8 +26,27 @@ jobs:
           sudo apt-get install -y xvfb curl jq tar unzip ca-certificates
 
       - name: Install sing-box
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          SB_VER=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name' | sed 's/^v//')
+          set -e
+          # 1. 优先通过网页 302 重定向解析最新版本号（不走 API，彻底避开 403 限流）
+          LATEST_URL=$(curl -fsSL -o /dev/null -w "%{url_effective}" "https://github.com/SagerNet/sing-box/releases/latest" || true)
+          SB_VER=$(echo "$LATEST_URL" | sed -nE 's|.*/tag/v?([0-9]+\.[0-9]+\.[0-9]+).*|\1|p')
+
+          # 2. 备选：携带 GitHub Token 请求 API
+          if [ -z "$SB_VER" ]; then
+            echo "重定向解析失败，尝试使用带 Token 的 API 获取..."
+            SB_VER=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | jq -r '.tag_name // empty' | sed 's/^v//' || true)
+          fi
+
+          # 3. 兜底稳定版本，防止极端网络情况下中断
+          if [ -z "$SB_VER" ] || [ "$SB_VER" = "null" ]; then
+            echo "未能动态获取最新版本，回退使用稳定版 1.11.4"
+            SB_VER="1.11.4"
+          fi
+
           echo "Installing sing-box v${SB_VER}..."
           curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-amd64.tar.gz" -o /tmp/sing-box.tar.gz
           tar -xzf /tmp/sing-box.tar.gz -C /tmp
