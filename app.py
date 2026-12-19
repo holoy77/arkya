@@ -41,6 +41,21 @@ def send_tg_message(text: str, image_path: str | None = None):
         print(f"[TG] 发送通知失败: {e}")
 
 
+def save_failure_screenshot(sb: SB | None, path: str = "screenshots/error_failure.png") -> str | None:
+    """在异常时尽量保存当前浏览器画面截图"""
+    if sb is None:
+        return None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        sb.save_screenshot(path)
+        if os.path.exists(path):
+            print(f"[Screenshot] 已保存失败截图: {path}")
+            return path
+    except Exception as se:
+        print(f"[Screenshot] 保存失败截图出错: {se}")
+    return None
+
+
 def build_singbox_config(hy2_url: str, config_path: str = "singbox.json") -> dict:
     """将 hysteria2:// 链接解析为 sing-box 客户端 JSON 配置"""
     parsed = urlparse(hy2_url.strip())
@@ -122,7 +137,6 @@ def start_singbox(hy2_url: str) -> subprocess.Popen | None:
     config_path = "singbox.json"
     build_singbox_config(hy2_url, config_path)
 
-    # 先校验配置文件
     check = subprocess.run(
         ["sing-box", "check", "-c", config_path],
         capture_output=True,
@@ -143,7 +157,6 @@ def start_singbox(hy2_url: str) -> subprocess.Popen | None:
         out = proc.stdout.read() if proc.stdout else ""
         raise RuntimeError(f"sing-box 启动失败:\n{out}")
 
-    # 验证代理出口 IP
     try:
         r = requests.get(
             "https://api.ipify.org?format=json",
@@ -211,13 +224,11 @@ def wait_for_discord_and_authorize(sb: SB, discord_token: str, timeout: int = 60
         url = sb.get_current_url().lower()
         print(f"[OAuth] 当前 URL: {url}")
 
-        # 已经回到 Arkya
         if "app.arkya.gg" in url and "/connexion" not in url:
             print("[OAuth] 已成功跳转回 Arkya 控制台！")
             return True
 
         if "discord.com" in url:
-            # 1) 如果处于登录页，注入 Token
             if "/login" in url and not token_injected:
                 print("[OAuth] 检测到 Discord 登录页，正在注入 Token...")
                 inject_discord_token(sb, discord_token)
@@ -225,7 +236,6 @@ def wait_for_discord_and_authorize(sb: SB, discord_token: str, timeout: int = 60
                 time.sleep(5)
                 continue
 
-            # 2) 如果处于 OAuth 授权页，尝试点击 Authorize / 授权 按钮
             if "oauth2/authorize" in url and not authorized_clicked:
                 time.sleep(2)
                 clicked = sb.execute_script(
@@ -256,11 +266,9 @@ def wait_for_discord_and_authorize(sb: SB, discord_token: str, timeout: int = 60
 
 def click_server_card(sb: SB) -> bool:
     """点击画布中间的服务器小方框，备选点击左侧 Services 列表中的服务器"""
-    # 优先点击画布中间的 Game server 卡片
     clicked = sb.execute_script(
         """
         const allEls = Array.from(document.querySelectorAll('div, button, a, section'));
-        // 1. 精准匹配中间包含 "Game server" 和端口(例如 :25572) 的卡片
         let card = allEls.find(el => {
             const t = (el.innerText || '').trim();
             return t.includes('Game server') && /\\d+\\.\\d+\\.\\d+\\.\\d+:\\d+/.test(t) && el.offsetWidth > 100 && el.offsetWidth < 450 && el.offsetHeight < 300;
@@ -270,7 +278,6 @@ def click_server_card(sb: SB) -> bool:
             card.click();
             return 'canvas-card';
         }
-        // 2. 备选：匹配左侧 Services 列表里的服务器项
         card = allEls.find(el => {
             const t = (el.innerText || '').trim();
             return (t.includes('Minecraft') || t.includes('Online for')) && el.offsetWidth > 80 && el.offsetWidth < 360 && el.offsetHeight > 30 && el.offsetHeight < 120;
@@ -300,6 +307,7 @@ def main():
 
     os.makedirs("screenshots", exist_ok=True)
     singbox_proc = None
+    failure_shot = None
 
     try:
         singbox_proc = start_singbox(hy2_url)
@@ -307,132 +315,127 @@ def main():
 
         print("[SB] 启动 SeleniumBase UC 模式 (xvfb 无头显示)...")
         with SB(uc=True, xvfb=True, proxy=proxy_arg) as sb:
-            sb.set_window_size(1920, 1080)
-
-            print(f"[Arkya] 打开登录页: {LOGIN_URL}")
-            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
-            time.sleep(4)
-
-            # 尝试处理可能存在的 Cloudflare Turnstile
             try:
-                sb.uc_gui_click_captcha()
-            except Exception:
-                pass
-            time.sleep(3)
-            sb.save_screenshot("screenshots/01_login.png")
+                sb.set_window_size(1920, 1080)
 
-            # 点击 Continue with Discord
-            print("[Arkya] 点击 Continue with Discord...")
-            discord_btn = sb.execute_script(
-                """
-                const els = Array.from(document.querySelectorAll('button, a'));
-                const btn = els.find(e => (e.innerText || '').toLowerCase().includes('continue with discord'));
-                if (btn) {
-                    btn.scrollIntoView({block: 'center'});
-                    btn.click();
-                    return true;
-                }
-                return false;
-                """
-            )
-            if not discord_btn:
-                sb.uc_click('button:contains("Continue with Discord")', reconnect_time=5)
+                print(f"[Arkya] 打开登录页: {LOGIN_URL}")
+                sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
+                time.sleep(4)
 
-            time.sleep(4)
-            ok = wait_for_discord_and_authorize(sb, discord_token, timeout=75)
-            sb.save_screenshot("screenshots/02_after_login.png")
-            if not ok:
-                raise RuntimeError(f"Discord 登录/授权未完成，当前 URL: {sb.get_current_url()}")
-
-            # 如果配置了指定项目 URL，则跳转过去（通常登录后会自动跳转）
-            if target_project_url and target_project_url not in sb.get_current_url():
-                print(f"[Arkya] 跳转到项目页: {target_project_url}")
-                sb.open(target_project_url)
-                time.sleep(5)
-
-            # 等待控制台页面渲染完成
-            time.sleep(4)
-            sb.save_screenshot("screenshots/03_dashboard.png")
-
-            # 点击中间的服务器方框
-            if not click_server_card(sb):
-                raise RuntimeError("未能找到或点击中间的服务器方框")
-
-            # 等待右侧抽屉弹出
-            time.sleep(3)
-            sb.save_screenshot("screenshots/04_server_panel.png")
-
-            body_before = sb.execute_script("return document.body.innerText || '';")
-            before_time = extract_extend_before(body_before)
-            print(f"[Renew] 续期前剩余时间文本: {before_time or '未检测到'}")
-
-            # 查找并点击 Extend by 7 days 按钮
-            clicked_extend = sb.execute_script(
-                """
-                const btns = Array.from(document.querySelectorAll('button, a'));
-                const target = btns.find(b => (b.innerText || '').toLowerCase().includes('extend by 7 days'));
-                if (target) {
-                    target.scrollIntoView({block: 'center'});
-                    if (target.disabled) return 'DISABLED';
-                    target.click();
-                    return 'CLICKED';
-                }
-                return 'NOT_FOUND';
-                """
-            )
-            print(f"[Renew] Extend by 7 days 按钮状态: {clicked_extend}")
-
-            if clicked_extend == "NOT_FOUND":
-                msg = f"⚠️ Arkya 未找到 Extend by 7 days 按钮\n当前到期提示: {before_time or '未知'}"
-                print(msg)
-                send_tg_message(msg, "screenshots/04_server_panel.png")
-                raise RuntimeError(msg)
-
-            if clicked_extend == "DISABLED":
-                msg = f"ℹ️ Arkya 续期按钮当前不可点击（可能尚未进入可续期窗口）\n当前到期提示: {before_time or '未知'}"
-                print(msg)
-                send_tg_message(msg, "screenshots/04_server_panel.png")
-                return
-
-            # 等待续期请求完成并刷新状态
-            time.sleep(5)
-            sb.save_screenshot("screenshots/05_after_extend.png")
-            body_after = sb.execute_script("return document.body.innerText || '';")
-            after_time = extract_extend_before(body_after)
-            print(f"[Renew] 续期后剩余时间文本: {after_time or '未检测到'}")
-
-            if after_time and after_time != before_time:
-                msg = f"✅ Arkya 续期成功！\n续期前: {before_time or '未知'}\n续期后: {after_time}"
-                print(msg)
-                send_tg_message(msg, "screenshots/05_after_extend.png")
-            else:
-                # 刷新一次页面再二次核实到期时间
-                print("[Renew] 页面文案未立即变化，刷新页面进行二次确认...")
-                sb.refresh()
-                time.sleep(6)
-                click_server_card(sb)
+                try:
+                    sb.uc_gui_click_captcha()
+                except Exception:
+                    pass
                 time.sleep(3)
-                sb.save_screenshot("screenshots/06_verify_after_refresh.png")
-                body_verify = sb.execute_script("return document.body.innerText || '';")
-                verify_time = extract_extend_before(body_verify)
-                print(f"[Renew] 刷新后到期时间文本: {verify_time or '未检测到'}")
+                sb.save_screenshot("screenshots/01_login.png")
 
-                if verify_time and verify_time != before_time:
-                    msg = f"✅ Arkya 续期成功（刷新确认）！\n续期前: {before_time or '未知'}\n续期后: {verify_time}"
+                print("[Arkya] 点击 Continue with Discord...")
+                discord_btn = sb.execute_script(
+                    """
+                    const els = Array.from(document.querySelectorAll('button, a'));
+                    const btn = els.find(e => (e.innerText || '').toLowerCase().includes('continue with discord'));
+                    if (btn) {
+                        btn.scrollIntoView({block: 'center'});
+                        btn.click();
+                        return true;
+                    }
+                    return false;
+                    """
+                )
+                if not discord_btn:
+                    sb.uc_click('button:contains("Continue with Discord")', reconnect_time=5)
+
+                time.sleep(4)
+                ok = wait_for_discord_and_authorize(sb, discord_token, timeout=75)
+                sb.save_screenshot("screenshots/02_after_login.png")
+                if not ok:
+                    raise RuntimeError(f"Discord 登录/授权未完成，当前 URL: {sb.get_current_url()}")
+
+                if target_project_url and target_project_url not in sb.get_current_url():
+                    print(f"[Arkya] 跳转到项目页: {target_project_url}")
+                    sb.open(target_project_url)
+                    time.sleep(5)
+
+                time.sleep(4)
+                sb.save_screenshot("screenshots/03_dashboard.png")
+
+                if not click_server_card(sb):
+                    raise RuntimeError("未能找到或点击中间的服务器方框")
+
+                time.sleep(3)
+                sb.save_screenshot("screenshots/04_server_panel.png")
+
+                body_before = sb.execute_script("return document.body.innerText || '';")
+                before_time = extract_extend_before(body_before)
+                print(f"[Renew] 续期前剩余时间文本: {before_time or '未检测到'}")
+
+                clicked_extend = sb.execute_script(
+                    """
+                    const btns = Array.from(document.querySelectorAll('button, a'));
+                    const target = btns.find(b => (b.innerText || '').toLowerCase().includes('extend by 7 days'));
+                    if (target) {
+                        target.scrollIntoView({block: 'center'});
+                        if (target.disabled) return 'DISABLED';
+                        target.click();
+                        return 'CLICKED';
+                    }
+                    return 'NOT_FOUND';
+                    """
+                )
+                print(f"[Renew] Extend by 7 days 按钮状态: {clicked_extend}")
+
+                if clicked_extend == "NOT_FOUND":
+                    msg = f"⚠️ Arkya 未找到 Extend by 7 days 按钮\n当前到期提示: {before_time or '未知'}"
                     print(msg)
-                    send_tg_message(msg, "screenshots/06_verify_after_refresh.png")
+                    send_tg_message(msg, "screenshots/04_server_panel.png")
+                    raise RuntimeError(msg)
+
+                if clicked_extend == "DISABLED":
+                    msg = f"ℹ️ Arkya 续期按钮当前不可点击（可能尚未进入可续期窗口）\n当前到期提示: {before_time or '未知'}"
+                    print(msg)
+                    send_tg_message(msg, "screenshots/04_server_panel.png")
+                    return
+
+                time.sleep(5)
+                sb.save_screenshot("screenshots/05_after_extend.png")
+                body_after = sb.execute_script("return document.body.innerText || '';")
+                after_time = extract_extend_before(body_after)
+                print(f"[Renew] 续期后剩余时间文本: {after_time or '未检测到'}")
+
+                if after_time and after_time != before_time:
+                    msg = f"✅ Arkya 续期成功！\n续期前: {before_time or '未知'}\n续期后: {after_time}"
+                    print(msg)
+                    send_tg_message(msg, "screenshots/05_after_extend.png")
                 else:
-                    msg = (
-                        f"⚠️ 已点击 Extend by 7 days，但到期时间未检测到变化，请检查截图。\n"
-                        f"点击前: {before_time or '未知'}\n刷新后: {verify_time or '未知'}"
-                    )
-                    print(msg)
-                    send_tg_message(msg, "screenshots/06_verify_after_refresh.png")
+                    print("[Renew] 页面文案未立即变化，刷新页面进行二次确认...")
+                    sb.refresh()
+                    time.sleep(6)
+                    click_server_card(sb)
+                    time.sleep(3)
+                    sb.save_screenshot("screenshots/06_verify_after_refresh.png")
+                    body_verify = sb.execute_script("return document.body.innerText || '';")
+                    verify_time = extract_extend_before(body_verify)
+                    print(f"[Renew] 刷新后到期时间文本: {verify_time or '未检测到'}")
+
+                    if verify_time and verify_time != before_time:
+                        msg = f"✅ Arkya 续期成功（刷新确认）！\n续期前: {before_time or '未知'}\n续期后: {verify_time}"
+                        print(msg)
+                        send_tg_message(msg, "screenshots/06_verify_after_refresh.png")
+                    else:
+                        msg = (
+                            f"⚠️ 已点击 Extend by 7 days，但到期时间未检测到变化，请检查截图。\n"
+                            f"点击前: {before_time or '未知'}\n刷新后: {verify_time or '未知'}"
+                        )
+                        print(msg)
+                        send_tg_message(msg, "screenshots/06_verify_after_refresh.png")
+            except Exception:
+                failure_shot = save_failure_screenshot(sb, "screenshots/error_failure.png")
+                raise
 
     except Exception as e:
         err_msg = f"❌ Arkya 续期脚本执行失败: {e}"
         print(err_msg)
-        send_tg_message(err_msg)
+        send_tg_message(err_msg, failure_shot)
         raise
     finally:
         stop_singbox(singbox_proc)
