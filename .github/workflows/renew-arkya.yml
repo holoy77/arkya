@@ -1,4 +1,4 @@
-name: Auto Renew Arkya
+name: Auto Renew Arkya (API)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
 jobs:
   renew:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -20,30 +20,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system dependencies & Xvfb
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb curl jq tar unzip ca-certificates
-
       - name: Install sing-box
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          # 1. 优先通过网页 302 重定向解析最新版本号（不走 API，彻底避开 403 限流）
           LATEST_URL=$(curl -fsSL -o /dev/null -w "%{url_effective}" "https://github.com/SagerNet/sing-box/releases/latest" || true)
           SB_VER=$(echo "$LATEST_URL" | sed -nE 's|.*/tag/v?([0-9]+\.[0-9]+\.[0-9]+).*|\1|p')
 
-          # 2. 备选：携带 GitHub Token 请求 API
           if [ -z "$SB_VER" ]; then
-            echo "重定向解析失败，尝试使用带 Token 的 API 获取..."
             SB_VER=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | jq -r '.tag_name // empty' | sed 's/^v//' || true)
           fi
 
-          # 3. 兜底稳定版本，防止极端网络情况下中断
           if [ -z "$SB_VER" ] || [ "$SB_VER" = "null" ]; then
-            echo "未能动态获取最新版本，回退使用稳定版 1.11.4"
             SB_VER="1.11.4"
           fi
 
@@ -56,27 +46,18 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install seleniumbase requests
-          seleniumbase install chromedriver latest
+          pip install requests
 
-      - name: Run Arkya renewal script
+      - name: Run Arkya API renewal script
         env:
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          ARKYA_API_TOKEN: ${{ secrets.ARKYA_API_TOKEN }}
+          ARKYA_SERVICE_ID: ${{ secrets.ARKYA_SERVICE_ID }}
+          ARKYA_EXTEND_PATH: ${{ secrets.ARKYA_EXTEND_PATH }}
           HY2_URL: ${{ secrets.HY2_URL }}
-          ARKYA_PROJECT_URL: ${{ secrets.ARKYA_PROJECT_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           python app.py
-
-      - name: Upload debug screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: arkya-screenshots
-          path: screenshots/
-          retention-days: 7
 
       - name: Cleanup sensitive files
         if: always()
